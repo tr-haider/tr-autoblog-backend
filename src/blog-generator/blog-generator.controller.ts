@@ -1,7 +1,9 @@
-import { Controller, Post, Body, Get, Query, Res } from '@nestjs/common';
+import { Controller, Post, Body, Get, Query, Res, UseGuards } from '@nestjs/common';
 import { Response } from 'express';
 import { BlogGeneratorService } from './blog-generator.service';
-import { BlogGenerationDto, BlogPostDto } from '../dto/blog.dto';
+import { BlogGenerationDto, BlogPostDto, ResearchQuestionsPromptDto } from '../dto/blog.dto';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { buildResearchQuestionsPrompt } from '../constants/prompt';
 import { BlogGenerationResponse, BlogPost } from '../interfaces/blog.interface';
 
 @Controller('blog-generator')
@@ -11,6 +13,12 @@ export class BlogGeneratorController {
   @Post('generate')
   async generateBlogPost(@Body() request: BlogGenerationDto): Promise<BlogGenerationResponse> {
     return this.blogGeneratorService.generateBlogPost(request);
+  }
+
+  @Post('research-questions-prompt')
+  @UseGuards(JwtAuthGuard)
+  getResearchQuestionsPrompt(@Body() dto: ResearchQuestionsPromptDto): { prompt: string } {
+    return { prompt: buildResearchQuestionsPrompt(dto) };
   }
 
   @Post('generate-docx')

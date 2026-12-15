@@ -7,7 +7,7 @@ import { BlogPost, EmailTemplate } from '../interfaces/blog.interface';
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
-  private transporter: nodemailer.Transporter;
+  private transporter: nodemailer.Transporter | null = null;
 
   constructor(private configService: ConfigService) {
     this.initializeTransporter();
@@ -15,16 +15,75 @@ export class EmailService {
 
   private initializeTransporter() {
     const emailConfig = this.configService.get('email');
-    
+
+    if (!emailConfig?.auth?.user || !emailConfig?.auth?.pass) {
+      this.logger.warn(
+        'EMAIL_USER / EMAIL_PASS not configured — email sending disabled',
+      );
+      return;
+    }
+
     this.transporter = nodemailer.createTransport({
-      host: emailConfig.host,
-      port: emailConfig.port,
-      secure: emailConfig.secure,
+      host: emailConfig.host || 'smtp.gmail.com',
+      port: emailConfig.port || 587,
+      secure: Boolean(emailConfig.secure),
       auth: {
         user: emailConfig.auth.user,
         pass: emailConfig.auth.pass,
       },
     });
+    this.logger.log(`Gmail SMTP ready (${emailConfig.auth.user})`);
+  }
+
+  async sendVerificationCode(
+    to: string,
+    code: string,
+    fullName?: string | null,
+  ): Promise<boolean> {
+    if (!this.transporter) {
+      this.logger.error(
+        'Gmail SMTP is not configured (EMAIL_USER / EMAIL_PASS) — cannot send verification email',
+      );
+      return false;
+    }
+
+    const from =
+      this.configService.get<string>('email.from') ||
+      this.configService.get<string>('email.auth.user');
+    if (!from) {
+      this.logger.error('EMAIL_FROM / EMAIL_USER is not configured');
+      return false;
+    }
+
+    const greeting = fullName?.trim() ? `Hi ${fullName.trim()},` : 'Hi,';
+
+    try {
+      const result = await this.transporter.sendMail({
+        from,
+        to,
+        subject: 'Your AutoBlog AI verification code',
+        text: `${greeting}\n\nYour verification code is: ${code}\n\nThis code expires in 15 minutes.\n\nIf you did not create an account, you can ignore this email.`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+            <p>${greeting}</p>
+            <p>Your AutoBlog AI verification code is:</p>
+            <p style="font-size: 28px; font-weight: bold; letter-spacing: 6px; margin: 24px 0;">${code}</p>
+            <p style="color: #64748b;">This code expires in 15 minutes.</p>
+            <p style="color: #64748b; font-size: 13px;">If you did not create an account, you can ignore this email.</p>
+          </div>
+        `,
+      });
+
+      this.logger.log(`Verification email sent to ${to}: ${result.messageId}`);
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Failed to send verification email to ${to}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
   }
 
   async sendBlogToMarketingTeam(blogPost: BlogPost): Promise<boolean> {
@@ -46,9 +105,16 @@ export class EmailService {
       }
 
       const emailTemplate = this.createBlogEmailTemplate(blogPost);
+
+      if (!this.transporter) {
+        this.logger.warn(
+          'SMTP is not configured (EMAIL_USER/EMAIL_PASS) — cannot send blog email',
+        );
+        return false;
+      }
       
       const mailOptions = {
-        from: this.configService.get('email.auth.user'),
+        from: this.configService.get('email.from'),
         to: marketingEmails.join(', '),
         subject: emailTemplate.subject,
         html: emailTemplate.htmlContent,
@@ -86,9 +152,16 @@ export class EmailService {
       }
 
       const emailTemplate = this.createWeeklyDigestTemplate(blogPosts);
+
+      if (!this.transporter) {
+        this.logger.warn(
+          'SMTP is not configured (EMAIL_USER/EMAIL_PASS) — cannot send weekly digest',
+        );
+        return false;
+      }
       
       const mailOptions = {
-        from: this.configService.get('email.auth.user'),
+        from: this.configService.get('email.from'),
         to: marketingEmails.join(', '),
         subject: emailTemplate.subject,
         html: emailTemplate.htmlContent,

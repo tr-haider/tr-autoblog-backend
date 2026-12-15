@@ -1,5 +1,12 @@
 export default () => ({
   port: parseInt(process.env.PORT as string, 10) || 3000,
+  database: {
+    url: process.env.DATABASE_URL,
+  },
+  jwt: {
+    secret: process.env.JWT_SECRET,
+    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  },
   llm: {
     provider: process.env.LLM_PROVIDER || 'groq', // 'groq', 'openai', 'ollama'
     model: process.env.LLM_MODEL || 'llama-3.1-8b-instant',
@@ -9,9 +16,11 @@ export default () => ({
     groqRequestTokenLimit: parseInt(process.env.GROQ_REQUEST_TOKEN_LIMIT || '6000', 10),
   },
   email: {
+    // Gmail SMTP (App Password) — no custom domain verification required
     host: process.env.EMAIL_HOST || 'smtp.gmail.com',
     port: parseInt(process.env.EMAIL_PORT as string, 10) || 587,
     secure: process.env.EMAIL_SECURE === 'true',
+    from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
     auth: {
       user: process.env.EMAIL_USER,
       pass: process.env.EMAIL_PASS,
@@ -88,11 +97,5 @@ export default () => ({
       '7 Steps to Developing a HIPAA-Compliant Healthcare App',
       'Top HIPAA Compliant Cloud Hosting for Startup and Enterprise'
     ]
-  },
-  googleSheets: {
-    serviceAccountEmail: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-    privateKey: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
-    spreadsheetId: process.env.GOOGLE_SHEET_ID,
-    defaultTab: process.env.GOOGLE_SHEET_DEFAULT_TAB || 'Blogs - AI mostly',
   },
 }); 

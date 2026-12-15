@@ -23,6 +23,18 @@ export interface BlogGenerationRequest {
   metaDescription?: string;
   angle?: string;
   cta?: string;
+  /** Author voice / style notes */
+  authorVoice?: string;
+  /** Questions the article body must cover (not an FAQ) */
+  researchQuestions?: string[];
+  /** Real portfolio / case study summaries the article may reference */
+  portfolioReferences?: string[];
+  /** Client testimonials, formatted as: "quote" - Name, Company */
+  testimonials?: string[];
+  /** Services to highlight */
+  services?: string[];
+  introGuidance?: string;
+  conclusionGuidance?: string;
 }
 
 export interface BlogGenerationResponse {

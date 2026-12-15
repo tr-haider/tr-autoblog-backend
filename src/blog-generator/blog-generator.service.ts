@@ -4,8 +4,19 @@ import { ChatOpenAI } from '@langchain/openai';
 import { ChatOllama } from '@langchain/ollama';
 import { ChatGroq } from '@langchain/groq';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { PromptTemplate } from '@langchain/core/prompts';
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType, ExternalHyperlink } from 'docx';
+import {
+  Document,
+  Packer,
+  Paragraph,
+  Table,
+  TableCell,
+  TableRow,
+  TextRun,
+  HeadingLevel,
+  AlignmentType,
+  ExternalHyperlink,
+  WidthType,
+} from 'docx';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -16,11 +27,25 @@ import {
 import { EmailService } from '../email-service/email.service';
 import { TopicResearchService } from '../topic-research/topic-research.service';
 import { SitemapService, SiteLink } from '../sitemap/sitemap.service';
+import { buildMediaCard, insertMediaCard, isMediaUrl } from './media-embed';
 import {
   buildBlogGenerationPrompt,
+  buildClosingPrompt,
+  buildExtensionPrompt,
   FALLBACK_TOPICS_PROMPT,
   SUGGESTED_TOPICS_PROMPT,
 } from '../constants/prompt';
+
+interface BlogDraft {
+  title: string;
+  summary: string;
+  /** Article HTML without the Additional Resources section */
+  content: string;
+  topic: string;
+  keywords: string[];
+  /** True when the model output was cut off and the text was recovered */
+  truncated: boolean;
+}
 
 @Injectable()
 export class BlogGeneratorService {
@@ -38,10 +63,9 @@ export class BlogGeneratorService {
     const baseUrl = this.configService.get<string>('llm.baseUrl');
     const apiKey = this.configService.get<string>('llm.apiKey');
 
-    console.log('provider', provider);
-    console.log('model', model);
-    console.log('baseUrl', baseUrl);
-    console.log('apiKey', apiKey);
+    this.logger.log(
+      `LLM config: provider=${provider}, model=${model}, baseUrl=${baseUrl ?? '(default)'}, apiKey=${apiKey ? 'set' : 'MISSING'}`,
+    );
 
     if (provider === 'groq') {
       this.llm = new ChatGroq({
@@ -83,15 +107,35 @@ export class BlogGeneratorService {
     return 128000;
   }
 
+  /** Upper bound for one completion, regardless of provider limits. */
+  private static readonly MAX_COMPLETION_TOKENS = 8192;
+  /** JSON-wrapped HTML costs about this many tokens per word (observed ~2). */
+  private static readonly TOKENS_PER_WORD_JSON = 2.3;
+  /** Plain HTML sections cost fewer tokens per word than JSON-wrapped output. */
+  private static readonly TOKENS_PER_WORD_HTML = 1.9;
+  private static readonly MAX_EXTENSION_PASSES = 3;
+  private static readonly MAX_WORDS_PER_EXTENSION = 1400;
+
   private desiredCompletionTokens(targetWordCount: number): number {
-    // JSON-wrapped HTML uses ~2–2.5 tokens per word
-    return Math.min(8192, Math.max(1024, Math.ceil(targetWordCount * 2.5)));
+    return Math.min(
+      BlogGeneratorService.MAX_COMPLETION_TOKENS,
+      Math.max(1024, Math.ceil(targetWordCount * 2.5)),
+    );
   }
 
-  private computeMaxCompletionTokens(prompt: string, targetWordCount: number): number {
+  /** Most words a single JSON-wrapped completion can hold for a prompt of this size. */
+  private maxWordsForPrompt(prompt: string): number {
+    const available =
+      this.getRequestTokenLimit() -
+      this.estimateTokens(prompt) -
+      BlogGeneratorService.TOKEN_BUDGET_BUFFER;
+    const tokens = Math.min(BlogGeneratorService.MAX_COMPLETION_TOKENS, available);
+    return Math.max(300, Math.floor(tokens / BlogGeneratorService.TOKENS_PER_WORD_JSON));
+  }
+
+  private computeMaxCompletionTokens(prompt: string, desiredTokens: number): number {
     const requestLimit = this.getRequestTokenLimit();
     const promptTokens = this.estimateTokens(prompt);
-    const desired = this.desiredCompletionTokens(targetWordCount);
     const available = requestLimit - promptTokens - BlogGeneratorService.TOKEN_BUDGET_BUFFER;
 
     if (available < 512) {
@@ -101,7 +145,7 @@ export class BlogGeneratorService {
       );
     }
 
-    return Math.min(desired, available);
+    return Math.min(desiredTokens, available);
   }
 
   private truncateForPrompt(value: string | undefined, maxChars: number): string | undefined {
@@ -111,8 +155,8 @@ export class BlogGeneratorService {
     return `${trimmed.slice(0, maxChars)}… [truncated]`;
   }
 
-  private async invokeLlm(prompt: string, targetWordCount: number): Promise<string> {
-    const maxTokens = this.computeMaxCompletionTokens(prompt, targetWordCount);
+  private async invokeLlm(prompt: string, desiredTokens: number): Promise<string> {
+    const maxTokens = this.computeMaxCompletionTokens(prompt, desiredTokens);
     this.logger.log(
       `LLM invoke: ~${this.estimateTokens(prompt)} prompt tokens, max completion ${maxTokens}`,
     );
@@ -120,47 +164,107 @@ export class BlogGeneratorService {
     return response.content as string;
   }
 
-  private stripAppendedResources(htmlContent: string): string {
-    const marker = '<h2>Additional Resources for Healthcare Tech Teams</h2>';
-    const idx = htmlContent.indexOf(marker);
-    return idx >= 0 ? htmlContent.slice(0, idx).trim() : htmlContent;
+  private extractHeadings(content: string): string[] {
+    return [...content.matchAll(/<h2[^>]*>(.*?)<\/h2>/gis)]
+      .map((m) => this.stripHtmlTags(m[1]))
+      .filter(Boolean);
   }
 
-  private buildExpansionPrompt(
-    htmlContent: string,
-    currentWords: number,
-    targetWordCount: number,
-    minWordCount: number,
-    topic: string,
-    keywords: string[],
-  ): string {
-    const maxChars = 7000;
-    let body = this.stripAppendedResources(htmlContent);
-    if (body.length > maxChars) {
-      const half = Math.floor(maxChars / 2);
-      body =
-        body.slice(0, half) +
-        '\n\n<!-- middle sections omitted for length -->\n\n' +
-        body.slice(-half);
+  /** Writes only the final section when the first pass ran out of tokens. */
+  private async writeClosing(request: BlogGenerationRequest, draft: BlogDraft): Promise<string> {
+    const prompt = buildClosingPrompt({
+      topic: request.topic,
+      tone: request.tone || 'professional',
+      primaryKeyword: request.keywords?.[0] || request.topic,
+      existingHeadings: this.extractHeadings(draft.content),
+      cta: this.truncateForPrompt(request.cta, 600),
+      conclusionGuidance: this.truncateForPrompt(request.conclusionGuidance, 400),
+    });
+    const raw = await this.invokeLlm(prompt, 700);
+    const html = this.cleanHtmlFragment(raw);
+    if (!html) throw new Error('Closing section was empty');
+    return html;
+  }
+
+  /** Writes new sections as plain HTML to reach the word target. Returns null if unusable. */
+  private async writeExtension(
+    request: BlogGenerationRequest,
+    draft: BlogDraft,
+    missingWords: number,
+  ): Promise<string | null> {
+    const wordsToWrite = Math.min(
+      Math.max(missingWords, 250),
+      BlogGeneratorService.MAX_WORDS_PER_EXTENSION,
+    );
+    const prompt = buildExtensionPrompt({
+      topic: request.topic,
+      tone: request.tone || 'professional',
+      primaryKeyword: request.keywords?.[0] || request.topic,
+      secondaryKeywords: request.keywords?.slice(1) || [],
+      existingHeadings: this.extractHeadings(draft.content),
+      missingWords: wordsToWrite,
+      topicsToCover: request.researchQuestions?.slice(0, 8),
+    });
+    const raw = await this.invokeLlm(
+      prompt,
+      Math.ceil(wordsToWrite * BlogGeneratorService.TOKENS_PER_WORD_HTML),
+    );
+    const html = this.cleanHtmlFragment(raw);
+    if (!html || this.calculateWordCount(html) < 60) return null;
+    return html;
+  }
+
+  /** Strips code fences and stray h1s, starts at the first h2, and closes cut-off tags. */
+  private cleanHtmlFragment(raw: string): string | null {
+    let html = raw.replace(/```(?:html)?/gi, '').trim();
+    if (html.startsWith('{')) return null; // model returned JSON instead of HTML
+    html = html.replace(/<h1[^>]*>.*?<\/h1>/gis, '');
+    const firstH2 = html.search(/<h2[\s>]/i);
+    if (firstH2 < 0) return null;
+    html = html.slice(firstH2).replace(/<[^>]*$/, '').trim();
+    return html ? this.closeOpenTags(html) : null;
+  }
+
+  /**
+   * Inserts new sections before the closing section (the last h2). When a checklist section
+   * sits right before the closing, they go before that too, so the article still ends on
+   * checklist, then closing.
+   */
+  private insertBeforeClosing(content: string, fragment: string): string {
+    const headings = [...content.matchAll(/<h2[\s>]/gi)].map((m) => m.index as number);
+    if (headings.length === 0 || headings[headings.length - 1] <= 0) {
+      return `${content}\n${fragment}`;
     }
 
-    return `Expand this healthcare blog from ${currentWords} to at least ${minWordCount} words (target ${targetWordCount}).
-
-Add depth to every section and more examples.
-
-Return ONLY valid JSON (no markdown fences):
-{
-  "title": "...",
-  "summary": "...",
-  "content": "FULL expanded HTML — entire article, not a partial diff",
-  "topic": "${topic}",
-  "keywords": ${JSON.stringify(keywords)},
-  "status": "draft"
-}
-
-Current draft HTML:
-${body}`;
+    let at = headings[headings.length - 1];
+    if (headings.length >= 3) {
+      const penultimate = headings[headings.length - 2];
+      const headingText = this.stripHtmlTags(content.slice(penultimate, at).match(/<h2[^>]*>(.*?)<\/h2>/is)?.[1] ?? '');
+      if (/check|before you|questions to ask|ready to/i.test(headingText)) at = penultimate;
+    }
+    return `${content.slice(0, at)}${fragment}\n${content.slice(at)}`;
   }
+
+  /** Closes any tags left open by a cut-off response so the HTML stays valid. */
+  private closeOpenTags(html: string): string {
+    const voidTags = new Set(['br', 'hr', 'img', 'input', 'meta', 'link']);
+    const stack: string[] = [];
+    const tagRegex = /<(\/?)([a-z][a-z0-9]*)\b[^>]*?(\/?)>/gi;
+    let m;
+    while ((m = tagRegex.exec(html)) !== null) {
+      const [, closing, name, selfClosing] = m;
+      const tag = name.toLowerCase();
+      if (voidTags.has(tag) || selfClosing) continue;
+      if (closing) {
+        const at = stack.lastIndexOf(tag);
+        if (at >= 0) stack.length = at;
+      } else {
+        stack.push(tag);
+      }
+    }
+    return html + stack.reverse().map((t) => `</${t}>`).join('');
+  }
+
 
   async generateBlogPost(request: BlogGenerationRequest): Promise<BlogGenerationResponse> {
     const startTime = Date.now();
@@ -172,46 +276,74 @@ ${body}`;
         `Generating blog post for topic: ${request.topic} (target ${targetWordCount} words)`,
       );
 
-      const prompt = await this.createBlogPrompt(request);
-      let rawResponse = await this.invokeLlm(prompt, targetWordCount);
-
-      this.logger.debug('Raw LLM response:', rawResponse);
-
-      let blogPost = await this.parseBlogResponse(rawResponse, request);
-
-      let expansionAttempts = 0;
-      while (blogPost.wordCount < minWordCount && expansionAttempts < 3) {
-        expansionAttempts += 1;
+      // Pass 1: write as much as fits in one request. A long target is finished by extension passes.
+      let prompt = await this.createBlogPrompt(request, targetWordCount);
+      const fitWords = this.maxWordsForPrompt(prompt);
+      let firstPassWords = targetWordCount;
+      if (targetWordCount > fitWords) {
+        firstPassWords = fitWords;
         this.logger.warn(
-          `Blog too short (${blogPost.wordCount}/${minWordCount} words). Expansion pass ${expansionAttempts}/3.`,
+          `Target of ${targetWordCount} words does not fit in one request (about ${fitWords} max). ` +
+            `Writing ${fitWords} first, then adding sections.`,
         );
-
-        const expansionPrompt = this.buildExpansionPrompt(
-          blogPost.content,
-          blogPost.wordCount,
-          targetWordCount,
-          minWordCount,
-          request.topic,
-          request.keywords || [],
-        );
-
-        rawResponse = await this.invokeLlm(expansionPrompt, targetWordCount);
-        blogPost = await this.parseBlogResponse(rawResponse, request);
-        this.logger.log(`After expansion pass ${expansionAttempts}: ${blogPost.wordCount} words`);
+        prompt = await this.createBlogPrompt(request, firstPassWords);
       }
 
+      const rawResponse = await this.invokeLlm(prompt, this.desiredCompletionTokens(firstPassWords));
+      this.logger.debug('Raw LLM response:', rawResponse);
+
+      const draft = this.extractDraft(rawResponse, request);
+
+      if (draft.truncated) {
+        this.logger.warn('First pass was cut off. Writing the closing section separately.');
+        try {
+          draft.content += '\n' + (await this.writeClosing(request, draft));
+        } catch (error) {
+          this.logger.error(`Could not write closing section: ${error.message}`);
+        }
+      }
+
+      // Extension passes: add new sections (plain HTML) until the minimum is reached.
+      let passes = 0;
+      while (
+        this.calculateWordCount(draft.content) < minWordCount &&
+        passes < BlogGeneratorService.MAX_EXTENSION_PASSES
+      ) {
+        passes += 1;
+        const current = this.calculateWordCount(draft.content);
+        this.logger.warn(
+          `Blog too short (${current}/${minWordCount} words). Adding sections, pass ${passes}/${BlogGeneratorService.MAX_EXTENSION_PASSES}.`,
+        );
+
+        try {
+          const added = await this.writeExtension(request, draft, targetWordCount - current);
+          if (!added) {
+            this.logger.warn('Extension pass returned no usable sections. Stopping.');
+            break;
+          }
+          draft.content = this.insertBeforeClosing(draft.content, added);
+          this.logger.log(
+            `After pass ${passes}: ${this.calculateWordCount(draft.content)} words`,
+          );
+        } catch (error) {
+          // Keep the article we already have rather than failing the whole request
+          this.logger.error(`Extension pass ${passes} failed: ${error.message}`);
+          break;
+        }
+      }
+
+      const blogPost = await this.finalizeBlog(draft, request);
       const generationTime = Date.now() - startTime;
 
       this.logger.log(
         `Blog post generated successfully in ${generationTime}ms (${blogPost.wordCount} words)`,
       );
-      
+
       return {
         success: true,
         blogPost,
         generationTime,
       };
-      
     } catch (error) {
       this.logger.error('Error generating blog post:', error.message);
       return {
@@ -464,20 +596,64 @@ ${body}`;
     ];
   }
 
-  private async createBlogPrompt(request: BlogGenerationRequest): Promise<string> {
-    const { resources, blogs } = await this.getSeparatedLinks();
-    const allLinks = [...resources, ...blogs];
+  private contentHasLink(html: string, url: string): boolean {
+    const norm = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
+    const target = norm(url);
+    const hrefs = [...html.matchAll(/href\s*=\s*["']([^"']+)["']/gi)].map((m) => norm(m[1]));
+    return hrefs.includes(target);
+  }
 
-    const relevantLinks = (request.selectedLinks && request.selectedLinks.length > 0)
-      ? allLinks.filter(link => request.selectedLinks?.includes(link.url))
-      : allLinks.filter(link =>
-          request.keywords?.some(keyword =>
-            link.title.toLowerCase().includes(keyword.toLowerCase()) ||
-            link.description?.toLowerCase().includes(keyword.toLowerCase())
-          )
-        ).slice(0, 3);
+  /**
+   * Resolves the links the writer chose (sitemap blogs, pages, portfolio, podcasts,
+   * external or manual URLs) into titled links. Unknown URLs are kept, not dropped.
+   * With no selection, falls back to up to 3 keyword matches.
+   */
+  private async resolveLinks(request: BlogGenerationRequest): Promise<SiteLink[]> {
+    const { resources, blogs, portfolio } = await this.getSeparatedLinks();
+    const known = [...resources, ...blogs, ...(portfolio ?? [])];
+    const selected = request.selectedLinks ?? [];
 
-    const wordCount = request.targetWordCount || 1200;
+    if (selected.length === 0) {
+      return known
+        .filter((link) =>
+          request.keywords?.some(
+            (k) =>
+              link.title.toLowerCase().includes(k.toLowerCase()) ||
+              link.description?.toLowerCase().includes(k.toLowerCase()),
+          ),
+        )
+        .slice(0, 3);
+    }
+
+    const norm = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
+    const byUrl = new Map(known.map((l) => [norm(l.url), l]));
+    const seen = new Set<string>();
+    const result: SiteLink[] = [];
+    for (const url of selected) {
+      const key = norm(url);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const hit = byUrl.get(key);
+      if (hit) {
+        result.push(hit);
+        continue;
+      }
+      const slug = url.split(/[?#]/)[0].split('/').filter(Boolean).pop() ?? url;
+      const title = decodeURIComponent(slug)
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+      result.push({ title, url, category: 'external', type: 'resource' });
+    }
+    return result;
+  }
+
+  private async createBlogPrompt(
+    request: BlogGenerationRequest,
+    wordCountOverride?: number,
+  ): Promise<string> {
+    const relevantLinks = await this.resolveLinks(request);
+
+    const wordCount = wordCountOverride ?? (request.targetWordCount || 1200);
 
     return buildBlogGenerationPrompt({
       topic: request.topic,
@@ -492,6 +668,17 @@ ${body}`;
       metaDescription: request.metaDescription,
       angle: this.truncateForPrompt(request.angle, 1200),
       cta: this.truncateForPrompt(request.cta, 2000),
+      authorVoice: this.truncateForPrompt(request.authorVoice, 600),
+      researchQuestions: request.researchQuestions?.slice(0, 10),
+      portfolioReferences: request.portfolioReferences
+        ?.slice(0, 3)
+        .map((p) => this.truncateForPrompt(p, 700) ?? ''),
+      testimonials: request.testimonials
+        ?.slice(0, 3)
+        .map((t) => this.truncateForPrompt(t, 400) ?? ''),
+      services: request.services?.slice(0, 5),
+      introGuidance: this.truncateForPrompt(request.introGuidance, 600),
+      conclusionGuidance: this.truncateForPrompt(request.conclusionGuidance, 600),
       relevantLinks: relevantLinks.map((l) => ({ title: l.title, url: l.url })),
       createdAt: new Date().toISOString(),
     });
@@ -560,40 +747,132 @@ ${body}`;
     }
   }
 
-  private async parseBlogResponse(response: string, request: BlogGenerationRequest): Promise<BlogPost> {
+  /** Reads the model's JSON. If the output was cut off, recovers the article text written so far. */
+  private extractDraft(response: string, request: BlogGenerationRequest): BlogDraft {
+    const complete = this.tryParseCompleteJson(response);
+    if (complete) {
+      return {
+        title: complete.title,
+        summary: complete.summary || 'Generated blog post summary',
+        content: complete.content,
+        topic: complete.topic || request.topic,
+        keywords: complete.keywords || request.keywords || [],
+        truncated: false,
+      };
+    }
+
+    const recovered = this.recoverTruncatedDraft(response);
+    if (recovered && this.calculateWordCount(recovered.content) >= 200) {
+      this.logger.warn(
+        `Model output was cut off. Recovered ${this.calculateWordCount(recovered.content)} words.`,
+      );
+      return {
+        title: recovered.title || this.titleFromContent(recovered.content) || request.topic,
+        summary: recovered.summary || 'Generated blog post summary',
+        content: this.closeOpenTags(recovered.content),
+        topic: request.topic,
+        keywords: request.keywords || [],
+        truncated: true,
+      };
+    }
+
+    throw new Error(
+      'The model did not return a usable article. Please try again, or lower the target word count.',
+    );
+  }
+
+  private tryParseCompleteJson(
+    response: string,
+  ): { title: string; summary?: string; content: string; topic?: string; keywords?: string[] } | null {
     try {
-      // Try to extract JSON from the response
-      let jsonMatch = response.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        throw new Error('No JSON found in response');
-      }
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) return null;
 
       let jsonStr = jsonMatch[0];
-      
       // Clean up common LLM response artifacts
       jsonStr = jsonStr.replace(/```json\s*/g, '').replace(/```\s*$/g, '');
-      
-      // Sanitize control characters in JSON string values
-      // This fixes issues with unescaped newlines, tabs, etc. in string literals
+      // Fix unescaped newlines, tabs, etc. inside string literals
       jsonStr = this.sanitizeJsonString(jsonStr);
-      
-      const parsed = JSON.parse(jsonStr);
-      
-      // Validate required fields
-      if (!parsed.title || !parsed.content) {
-        throw new Error('Missing required fields in parsed response');
-      }
 
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed.title || !parsed.content) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Pulls title, summary and the (unfinished) content string out of cut-off JSON. */
+  private recoverTruncatedDraft(
+    raw: string,
+  ): { title?: string; summary?: string; content: string } | null {
+    const keyIdx = raw.indexOf('"content"');
+    if (keyIdx < 0) return null;
+    const colon = raw.indexOf(':', keyIdx);
+    const quote = colon < 0 ? -1 : raw.indexOf('"', colon + 1);
+    if (quote < 0) return null;
+
+    let content = '';
+    let i = quote + 1;
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (ch === '"') break; // end of the string value
+      if (ch !== '\\') {
+        content += ch;
+        i += 1;
+        continue;
+      }
+      const next = raw[i + 1];
+      if (next === undefined) break;
+      if (next === 'u') {
+        const hex = raw.slice(i + 2, i + 6);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) break;
+        content += String.fromCharCode(parseInt(hex, 16));
+        i += 6;
+        continue;
+      }
+      const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' };
+      content += escapes[next] ?? next;
+      i += 2;
+    }
+
+    const readString = (key: string): string | undefined => {
+      const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+      if (!m) return undefined;
+      try {
+        return JSON.parse(`"${m[1]}"`);
+      } catch {
+        return undefined;
+      }
+    };
+
+    return { title: readString('title'), summary: readString('summary'), content: content.trim() };
+  }
+
+  private titleFromContent(content: string): string | undefined {
+    const m = content.match(/<h1[^>]*>(.*?)<\/h1>/is);
+    return m ? this.stripHtmlTags(m[1]) : undefined;
+  }
+
+  /** Appends the Additional Resources section and computes final counts. */
+  private async finalizeBlog(draft: BlogDraft, request: BlogGenerationRequest): Promise<BlogPost> {
       // Get dynamic resources section based on user selections
-      const { resources } = await this.getSeparatedLinks();
-      const selectedResources = (request.selectedLinks && request.selectedLinks.length > 0)
-        ? resources.filter(resource => request.selectedLinks?.includes(resource.url))
-        : resources.filter(resource =>
-            request.keywords?.some(keyword =>
-              resource.title.toLowerCase().includes(keyword.toLowerCase()) ||
-              resource.description?.toLowerCase().includes(keyword.toLowerCase())
-            )
-          ).slice(0, 3);
+      const resolved = await this.resolveLinks(request);
+
+      // Podcast and video links become clickable preview cards.
+      let body = draft.content;
+      for (const link of resolved.filter((l) => isMediaUrl(l.url))) {
+        try {
+          body = insertMediaCard(body, await buildMediaCard(link.url, link.title));
+        } catch (e) {
+          this.logger.warn(`Media card failed for ${link.url}: ${(e as Error).message}`);
+        }
+      }
+      draft = { ...draft, content: body };
+
+      const selectedResources = resolved.filter(
+        (link) => !this.contentHasLink(draft.content, link.url),
+      );
 
       // Build the dynamic resources section
       let resourcesSection = '';
@@ -619,44 +898,26 @@ ${selectedResources.map(resource => `<li><a href="${resource.url}">${resource.ti
       }
 
       // Append the resources section to the content
-      const finalContent = parsed.content + resourcesSection;
+      const finalContent = draft.content + resourcesSection;
 
-      // Calculate actual word count from final content
       const actualWordCount = this.calculateWordCount(finalContent);
       const actualReadingTime = this.calculateReadingTime(finalContent);
 
       return {
-        title: parsed.title,
-        summary: parsed.summary || 'Generated blog post summary',
+        title: draft.title,
+        summary: draft.summary,
         content: finalContent,
-        topic: parsed.topic || request.topic,
-        keywords: parsed.keywords || request.keywords || [],
+        topic: draft.topic,
+        keywords: draft.keywords,
         wordCount: actualWordCount,
         readingTime: actualReadingTime,
         status: 'draft',
         createdAt: new Date(),
       };
-      
-    } catch (error) {
-      this.logger.error('Failed to parse blog response:', error.message);
-      
-      // Fallback: create a basic blog post
-      return {
-        title: `Blog Post: ${request.topic}`,
-        summary: 'Generated blog post about healthcare technology and compliance.',
-        content: `<h1>${request.topic}</h1><p>This is a generated blog post about ${request.topic.toLowerCase()}.</p>`,
-        topic: request.topic,
-        keywords: request.keywords || [],
-        wordCount: 100,
-        readingTime: 1,
-        status: 'draft',
-        createdAt: new Date(),
-      };
-    }
   }
 
   private async createDocxDocument(blogPost: BlogPost): Promise<Buffer> {
-    const children: Paragraph[] = [];
+    const children: Array<Paragraph | Table> = [];
 
     // Add title
     children.push(new Paragraph({
@@ -730,6 +991,34 @@ ${selectedResources.map(resource => `<li><a href="${resource.url}">${resource.ti
             }));
           }
           break;
+
+        case 'ol':
+          (element.items || []).forEach((listItem, index) => {
+            const textRuns = this.parseTextWithFormatting(listItem);
+            children.push(new Paragraph({
+              children: [new TextRun({ text: `${index + 1}. ` }), ...textRuns],
+              spacing: { before: 100, after: 100 },
+              indent: { left: 720 },
+            }));
+          });
+          break;
+
+        case 'blockquote':
+          if (element.text.trim()) {
+            children.push(new Paragraph({
+              children: [new TextRun({ text: element.text, italics: true })],
+              spacing: { before: 240, after: 240 },
+              indent: { left: 720, right: 720 },
+            }));
+          }
+          break;
+
+        case 'table':
+          if (element.rows && element.rows.length > 0) {
+            children.push(this.buildDocxTable(element.rows, element.headerRow ?? false));
+            children.push(new Paragraph({ text: '', spacing: { after: 200 } }));
+          }
+          break;
       }
     }
 
@@ -745,41 +1034,83 @@ ${selectedResources.map(resource => `<li><a href="${resource.url}">${resource.ti
     return await Packer.toBuffer(doc);
   }
 
-  private parseHtmlToElements(html: string): Array<{type: string, text: string, items?: string[]}> {
-    const elements: Array<{type: string, text: string, items?: string[]}> = [];
-    
-    // Match all HTML elements
-    const elementRegex = /<(h[23]|p|ul)(?:[^>]*)>(.*?)<\/\1>/gs;
+  private parseHtmlToElements(
+    html: string,
+  ): Array<{ type: string; text: string; items?: string[]; rows?: string[][]; headerRow?: boolean }> {
+    const elements: Array<{
+      type: string;
+      text: string;
+      items?: string[];
+      rows?: string[][];
+      headerRow?: boolean;
+    }> = [];
+
+    // Match all supported block elements, in document order
+    const elementRegex = /<(h[23]|p|ul|ol|blockquote|table)(?:\s[^>]*)?>(.*?)<\/\1>/gs;
     let match;
-    
+
     while ((match = elementRegex.exec(html)) !== null) {
       const tagName = match[1];
       const content = match[2];
-      
-      if (tagName === 'ul') {
-        // Extract list items
+
+      if (tagName === 'ul' || tagName === 'ol') {
         const listItems: string[] = [];
-        const liRegex = /<li(?:[^>]*)>(.*?)<\/li>/gs;
+        const liRegex = /<li(?:\s[^>]*)?>(.*?)<\/li>/gs;
         let liMatch;
-        
+
         while ((liMatch = liRegex.exec(content)) !== null) {
           listItems.push(this.stripHtmlTags(liMatch[1]));
         }
-        
-        elements.push({
-          type: 'ul',
-          text: '',
-          items: listItems
-        });
+
+        elements.push({ type: tagName, text: '', items: listItems });
+      } else if (tagName === 'table') {
+        const rows: string[][] = [];
+        let headerRow = false;
+        const trRegex = /<tr(?:\s[^>]*)?>(.*?)<\/tr>/gs;
+        let trMatch;
+
+        while ((trMatch = trRegex.exec(content)) !== null) {
+          const cells: string[] = [];
+          const cellRegex = /<(t[hd])(?:\s[^>]*)?>(.*?)<\/\1>/gs;
+          let cellMatch;
+          while ((cellMatch = cellRegex.exec(trMatch[1])) !== null) {
+            if (rows.length === 0 && cellMatch[1] === 'th') headerRow = true;
+            cells.push(this.stripHtmlTags(cellMatch[2]));
+          }
+          if (cells.length > 0) rows.push(cells);
+        }
+
+        elements.push({ type: 'table', text: '', rows, headerRow });
       } else {
-        elements.push({
-          type: tagName,
-          text: this.stripHtmlTags(content)
-        });
+        elements.push({ type: tagName, text: this.stripHtmlTags(content) });
       }
     }
-    
+
     return elements;
+  }
+
+  private buildDocxTable(rows: string[][], headerRow: boolean): Table {
+    const columnCount = Math.max(...rows.map((r) => r.length));
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: rows.map(
+        (cells, rowIndex) =>
+          new TableRow({
+            tableHeader: headerRow && rowIndex === 0,
+            children: Array.from({ length: columnCount }, (_, i) =>
+              new TableCell({
+                children: [
+                  new Paragraph({
+                    children: [
+                      new TextRun({ text: cells[i] ?? '', bold: headerRow && rowIndex === 0 }),
+                    ],
+                  }),
+                ],
+              }),
+            ),
+          }),
+      ),
+    });
   }
 
   private parseTextWithFormatting(text: string): TextRun[] {
@@ -902,6 +1233,35 @@ ${selectedResources.map(resource => `<li><a href="${resource.url}">${resource.ti
             border-radius: 3px;
             font-family: 'Courier New', monospace;
         }
+        ol {
+            margin-bottom: 15px;
+            padding-left: 24px;
+        }
+        blockquote {
+            margin: 24px 0;
+            padding: 12px 20px;
+            border-left: 4px solid #74e206;
+            background-color: #f5f5f5;
+            font-style: italic;
+        }
+        blockquote p {
+            margin: 0;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+            font-size: 15px;
+        }
+        th, td {
+            border: 1px solid #ddd;
+            padding: 10px 12px;
+            text-align: left;
+            vertical-align: top;
+        }
+        th {
+            background-color: #f5f5f5;
+        }
         pre {
             background-color: #f8f9fa;
             padding: 15px;
@@ -933,7 +1293,7 @@ ${selectedResources.map(resource => `<li><a href="${resource.url}">${resource.ti
         ${blogPost.content || '<p>No content available</p>'}
         
         <div class="footer">
-            <p>Generated by AutoBlog AI on ${blogPost.createdAt ? new Date(blogPost.createdAt).toLocaleDateString() : new Date().toLocaleDateString()}</p>
+            <p>Generated by Brook on ${blogPost.createdAt ? new Date(blogPost.createdAt).toLocaleDateString() : new Date().toLocaleDateString()}</p>
         </div>
     </div>
 </body>

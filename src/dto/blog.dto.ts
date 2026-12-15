@@ -46,6 +46,38 @@ export class BlogGenerationDto {
   @IsOptional()
   @IsString()
   cta?: string;
+
+  @IsOptional()
+  @IsString()
+  authorVoice?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  researchQuestions?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  portfolioReferences?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  testimonials?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  services?: string[];
+
+  @IsOptional()
+  @IsString()
+  introGuidance?: string;
+
+  @IsOptional()
+  @IsString()
+  conclusionGuidance?: string;
 }
 
 export class BlogPostDto {
@@ -77,3 +109,16 @@ export class BlogPostDto {
   @IsString()
   createdAt: string;
 } 
+export class ResearchQuestionsPromptDto {
+  @IsString()
+  topic: string;
+
+  @IsArray()
+  @IsString({ each: true })
+  primaryKeywords: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  secondaryKeywords?: string[];
+}

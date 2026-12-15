@@ -3,11 +3,14 @@ import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { AuthModule } from './auth/auth.module';
+import { BlogDraftsModule } from './blog-drafts/blog-drafts.module';
 import { BlogGeneratorModule } from './blog-generator/blog-generator.module';
+import { DatabaseModule } from './database/database.module';
 import { EmailModule } from './email-service/email.module';
 import { SchedulerModule } from './scheduler/scheduler.module';
 import { TopicResearchModule } from './topic-research/topic-research.module';
-import { GoogleSheetsModule } from './google-sheets/google-sheets.module';
+import { ContentTrackerModule } from './content-tracker/content-tracker.module';
 import configuration from './config/configuration';
 import * as path from 'path';
 
@@ -22,11 +25,14 @@ import * as path from 'path';
       load: [configuration],
     }),
     ScheduleModule.forRoot(),
+    DatabaseModule,
+    AuthModule,
     BlogGeneratorModule,
+    BlogDraftsModule,
     EmailModule,
     SchedulerModule,
     TopicResearchModule,
-    GoogleSheetsModule,
+    ContentTrackerModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
+import axios from 'axios';
 import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType } from 'docx';
 import { BlogPost, EmailTemplate } from '../interfaces/blog.interface';
 
@@ -40,9 +41,74 @@ export class EmailService {
     code: string,
     fullName?: string | null,
   ): Promise<boolean> {
+    const greeting = fullName?.trim() ? `Hi ${fullName.trim()},` : 'Hi,';
+    const subject = 'Your AutoBlog AI verification code';
+    const text = `${greeting}\n\nYour verification code is: ${code}\n\nThis code expires in 15 minutes.\n\nIf you did not create an account, you can ignore this email.`;
+    const html = `
+          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+            <p>${greeting}</p>
+            <p>Your AutoBlog AI verification code is:</p>
+            <p style="font-size: 28px; font-weight: bold; letter-spacing: 6px; margin: 24px 0;">${code}</p>
+            <p style="color: #64748b;">This code expires in 15 minutes.</p>
+            <p style="color: #64748b; font-size: 13px;">If you did not create an account, you can ignore this email.</p>
+          </div>
+        `;
+
+    // Resend is preferred: it is built for sending from servers. Gmail SMTP is the fallback.
+    const resendKey = this.configService.get<string>('resend.apiKey')?.trim();
+    if (resendKey) {
+      return this.sendViaResend(resendKey, { to, subject, text, html });
+    }
+    return this.sendViaSmtp({ to, subject, text, html });
+  }
+
+  private async sendViaResend(
+    apiKey: string,
+    mail: { to: string; subject: string; text: string; html: string },
+  ): Promise<boolean> {
+    const from = this.configService.get<string>('resend.from')?.trim();
+    if (!from) {
+      this.logger.error(
+        'RESEND_API_KEY is set but RESEND_FROM is not — cannot send verification email',
+      );
+      return false;
+    }
+
+    try {
+      const res = await axios.post(
+        'https://api.resend.com/emails',
+        { from, ...mail },
+        {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          timeout: 15000,
+        },
+      );
+      this.logger.log(
+        `Verification email sent via Resend to ${mail.to}: ${res.data?.id}`,
+      );
+      return true;
+    } catch (error) {
+      const detail = axios.isAxiosError(error)
+        ? `${error.response?.status ?? ''} ${JSON.stringify(error.response?.data ?? error.message)}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      this.logger.error(
+        `Failed to send verification email via Resend to ${mail.to}: ${detail}`,
+      );
+      return false;
+    }
+  }
+
+  private async sendViaSmtp(mail: {
+    to: string;
+    subject: string;
+    text: string;
+    html: string;
+  }): Promise<boolean> {
     if (!this.transporter) {
       this.logger.error(
-        'Gmail SMTP is not configured (EMAIL_USER / EMAIL_PASS) — cannot send verification email',
+        'No email provider configured (set RESEND_API_KEY + RESEND_FROM, or EMAIL_USER + EMAIL_PASS) — cannot send verification email',
       );
       return false;
     }
@@ -55,30 +121,15 @@ export class EmailService {
       return false;
     }
 
-    const greeting = fullName?.trim() ? `Hi ${fullName.trim()},` : 'Hi,';
-
     try {
-      const result = await this.transporter.sendMail({
-        from,
-        to,
-        subject: 'Your AutoBlog AI verification code',
-        text: `${greeting}\n\nYour verification code is: ${code}\n\nThis code expires in 15 minutes.\n\nIf you did not create an account, you can ignore this email.`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
-            <p>${greeting}</p>
-            <p>Your AutoBlog AI verification code is:</p>
-            <p style="font-size: 28px; font-weight: bold; letter-spacing: 6px; margin: 24px 0;">${code}</p>
-            <p style="color: #64748b;">This code expires in 15 minutes.</p>
-            <p style="color: #64748b; font-size: 13px;">If you did not create an account, you can ignore this email.</p>
-          </div>
-        `,
-      });
-
-      this.logger.log(`Verification email sent to ${to}: ${result.messageId}`);
+      const result = await this.transporter.sendMail({ from, ...mail });
+      this.logger.log(
+        `Verification email sent to ${mail.to}: ${result.messageId}`,
+      );
       return true;
     } catch (error) {
       this.logger.error(
-        `Failed to send verification email to ${to}: ${
+        `Failed to send verification email to ${mail.to}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

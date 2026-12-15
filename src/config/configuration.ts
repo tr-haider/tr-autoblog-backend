@@ -15,6 +15,11 @@ export default () => ({
     // Groq on_demand tier: input + max_tokens must stay within this per request
     groqRequestTokenLimit: parseInt(process.env.GROQ_REQUEST_TOKEN_LIMIT || '6000', 10),
   },
+  resend: {
+    // Preferred sender for verification emails (https://resend.com)
+    apiKey: process.env.RESEND_API_KEY,
+    from: process.env.RESEND_FROM,
+  },
   email: {
     // Gmail SMTP (App Password) — no custom domain verification required
     host: process.env.EMAIL_HOST || 'smtp.gmail.com',

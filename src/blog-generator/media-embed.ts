@@ -6,6 +6,8 @@ export interface MediaCard {
   image?: string;
   host: string;
   kind: 'Podcast' | 'Video';
+  /** YouTube video that can play inline in the preview. */
+  videoId?: string;
 }
 
 const PODCAST_RE =
@@ -21,6 +23,16 @@ const esc = (s: string) =>
 
 function youtubeId(url: string): string | undefined {
   const m = url.match(/(?:v=|youtu\.be\/)([\w-]{11})/);
+  return m?.[1];
+}
+
+/** Finds a YouTube video id embedded in or linked from a page (e.g. a podcast episode page). */
+function youtubeIdFromPage(html: string): string | undefined {
+  // Page builders store URLs in JSON attributes with escaped slashes and entities.
+  const plain = html.replace(/\\\//g, '/').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+  const m = plain.match(
+    /(?:youtube(?:-nocookie)?\.com\/(?:embed\/|watch\?(?:[^"'\s>]*&(?:amp;)?)?v=)|youtu\.be\/)([\w-]{11})/i,
+  );
   return m?.[1];
 }
 
@@ -43,7 +55,10 @@ export async function buildMediaCard(url: string, fallbackTitle: string): Promis
     kind: VIDEO_RE.test(url) ? 'Video' : 'Podcast',
   };
   const yt = youtubeId(url);
-  if (yt) card.image = `https://img.youtube.com/vi/${yt}/hqdefault.jpg`;
+  if (yt) {
+    card.videoId = yt;
+    card.image = `https://img.youtube.com/vi/${yt}/hqdefault.jpg`;
+  }
   try {
     const res = await axios.get<string>(url, {
       timeout: 6000,
@@ -55,6 +70,8 @@ export async function buildMediaCard(url: string, fallbackTitle: string): Promis
     const title = metaContent(html, 'og:title') ?? html.match(/<title[^>]*>([^<]+)</i)?.[1];
     if (title) card.title = title.trim();
     const img = metaContent(html, 'og:image');
+    const pageVideo = card.videoId ?? youtubeIdFromPage(html);
+    if (pageVideo) card.videoId = pageVideo;
     if (img && !card.image) card.image = new URL(img, url).toString();
   } catch {
     // Keep the fallback card.
@@ -62,13 +79,26 @@ export async function buildMediaCard(url: string, fallbackTitle: string): Promis
   return card;
 }
 
+/** A real YouTube player, with a plain link underneath for exports that drop iframes. */
+function renderVideoEmbed(card: MediaCard): string {
+  const watch = `https://www.youtube.com/watch?v=${card.videoId}`;
+  return `
+<div class="media-card" data-youtube-id="${esc(card.videoId!)}" style="margin:28px 0;">
+<div style="position:relative;width:100%;max-width:760px;padding-top:42.75%;border-radius:12px;overflow:hidden;background:#000;">
+<iframe src="https://www.youtube.com/embed/${esc(card.videoId!)}?rel=0" title="${esc(card.title)}" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen loading="lazy"></iframe>
+</div>
+<p style="margin:8px 0 0;font-size:14px;"><a href="${esc(watch)}" target="_blank" rel="noopener noreferrer">Watch on YouTube: ${esc(card.title)}</a></p>
+</div>`;
+}
+
 /** Inline-styled so it survives HTML and DOCX export as well as the preview. */
 export function renderMediaCard(card: MediaCard): string {
+  if (card.videoId) return renderVideoEmbed(card);
   const thumb = card.image
     ? `<img src="${esc(card.image)}" alt="${esc(card.title)}" style="display:block;width:100%;max-height:340px;object-fit:cover;" />`
     : `<div style="height:200px;background:#0f172a;"></div>`;
   return `
-<div class="media-card" style="margin:28px 0;">
+<div class="media-card"${card.videoId ? ` data-youtube-id="${esc(card.videoId)}"` : ''} style="margin:28px 0;">
 <a href="${esc(card.url)}" target="_blank" rel="noopener noreferrer" style="display:block;position:relative;max-width:640px;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;text-decoration:none;color:inherit;background:#fff;">
 <div style="position:relative;">${thumb}<span style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:64px;height:64px;border-radius:50%;background:rgba(0,0,0,0.7);color:#fff;font-size:28px;line-height:64px;text-align:center;">&#9654;</span></div>
 <div style="padding:12px 16px;"><div style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#64748b;">${card.kind} &middot; ${esc(card.host)}</div><div style="font-size:16px;font-weight:600;margin-top:4px;">${esc(card.title)}</div></div>

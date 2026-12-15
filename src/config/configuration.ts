@@ -20,10 +20,11 @@ export default () => ({
     host: process.env.EMAIL_HOST || 'smtp.gmail.com',
     port: parseInt(process.env.EMAIL_PORT as string, 10) || 587,
     secure: process.env.EMAIL_SECURE === 'true',
-    from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
+    from: (process.env.EMAIL_FROM || process.env.EMAIL_USER)?.trim(),
     auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
+      user: process.env.EMAIL_USER?.trim(),
+      // Google shows app passwords in groups of four; stray spaces or newlines from pasting are not part of it.
+      pass: process.env.EMAIL_PASS?.replace(/\s+/g, ''),
     },
   },
   marketing: {

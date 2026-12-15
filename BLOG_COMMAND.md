@@ -12,7 +12,7 @@ This command will:
 2. 🔍 Research trending AI and HIPAA healthcare topics
 3. 📝 Generate a professional blog post
 4. 📧 Email the blog to your marketing team
-5. 📊 Show a summary of the generated content
+5. 📊 Show a summary of the generated content.
 
 ## Available Commands
 
